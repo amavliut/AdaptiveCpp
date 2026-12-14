@@ -49,7 +49,9 @@
 #include <cstddef>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <numeric>
+#include <set>
 
 #define DEBUG_SUBCFG_FORMATION
 
@@ -465,6 +467,9 @@ public:
   const BlockVector &getNewBlocks() const noexcept { return NewBlocks_; }
 
   size_t getEntryId() const noexcept { return EntryId_; }
+  const llvm::SmallDenseMap<llvm::BasicBlock *, size_t> &getExitIds() const noexcept {
+    return ExitIds_;
+  }
 
   llvm::BasicBlock *getEntry() noexcept { return EntryBB_; }
   llvm::BasicBlock *getExit() noexcept { return ExitBB_; }
@@ -1278,6 +1283,96 @@ llvm::BasicBlock *generateWhileSwitchAround(llvm::BasicBlock *PreHeader, llvm::B
   return WhileHeader;
 }
 
+// check if the barrier graph is reducible (each cycle is entered at one barrier only) as opposed
+// to irreducible (e.g. a loop with barriers in both branches of an if and none at its header)
+bool isBarrierGraphReducible(const std::vector<SubCFG> &SubCFGs) {
+  // std::map: ExitBarrierId is DenseMap's empty key
+  std::map<size_t, llvm::SmallVector<size_t, 4>> Succs;
+  for (auto &Cfg : SubCFGs)
+    for (auto &[Barrier, Id] : Cfg.getExitIds())
+      if (!llvm::is_contained(Succs[Cfg.getEntryId()], Id))
+        Succs[Cfg.getEntryId()].push_back(Id);
+
+  // Dom dominates N iff N is not reachable from the entry barrier without passing Dom
+  auto Dominates = [&Succs](size_t Dom, size_t N) {
+    if (Dom == EntryBarrierId)
+      return true;
+    std::set<size_t> Seen{EntryBarrierId};
+    llvm::SmallVector<size_t, 8> WL{EntryBarrierId};
+    while (!WL.empty())
+      for (auto S : Succs[WL.pop_back_val()])
+        if (S != Dom && Seen.insert(S).second)
+          WL.push_back(S);
+    return !Seen.count(N);
+  };
+
+  // reducible iff the target of each back edge of a DFS dominates its source
+  std::set<size_t> OnStack, Done;
+  std::function<bool(size_t)> DFS = [&](size_t N) {
+    OnStack.insert(N);
+    for (auto S : Succs[N]) {
+      if (OnStack.count(S)) {
+        if (!Dominates(S, N))
+          return false;
+      } else if (!Done.count(S) && !DFS(S)) {
+        return false;
+      }
+    }
+    OnStack.erase(N);
+    Done.insert(N);
+    return true;
+  };
+  return DFS(EntryBarrierId);
+}
+
+// Replaces the while/switch dispatcher by direct branches between the subCFGs, so that a loop
+// around barriers is a natural loop again
+void replaceWhileSwitchWithDirectBranches(llvm::Function &F, llvm::BasicBlock *WhileHeader,
+                                          std::vector<SubCFG> &SubCFGs,
+                                          llvm::AllocaInst *LastBarrierIdStorage) {
+  auto *Switch = llvm::cast<llvm::SwitchInst>(WhileHeader->getTerminator());
+  auto *IdT = llvm::cast<llvm::IntegerType>(LastBarrierIdStorage->getAllocatedType());
+  auto Target = [Switch, IdT](size_t Id) {
+    return Switch->findCaseValue(llvm::ConstantInt::get(IdT, Id))->getCaseSuccessor();
+  };
+  // a new predecessor of BB gets the incoming values BB's PHIs have from the while header
+  auto AddPhiIncoming = [WhileHeader](llvm::BasicBlock *BB, llvm::BasicBlock *NewPred) {
+    for (auto &Phi : BB->phis())
+      Phi.addIncoming(Phi.getIncomingValueForBlock(WhileHeader), NewPred);
+  };
+
+  for (auto &Cfg : SubCFGs) {
+    llvm::SmallVector<size_t, 4> Ids;
+    for (auto &[Barrier, Id] : Cfg.getExitIds())
+      if (!llvm::is_contained(Ids, Id))
+        Ids.push_back(Id);
+    llvm::sort(Ids); // the default target is the last one: the kernel exit, if possible
+
+    auto *Next =
+        llvm::BasicBlock::Create(F.getContext(), "cbs.next." + llvm::Twine{Cfg.getEntryId()}, &F,
+                                 Cfg.getExit()->getNextNode());
+    llvm::IRBuilder<> Builder{Next};
+    if (Ids.size() == 1) {
+      Builder.CreateBr(Target(Ids[0]));
+    } else {
+      auto *Id = Builder.CreateLoad(IdT, LastBarrierIdStorage, "cbs.next.id");
+      auto *NextSwitch = Builder.CreateSwitch(Id, Target(Ids.back()), Ids.size() - 1);
+      for (auto CaseId : llvm::drop_end(Ids))
+        NextSwitch->addCase(llvm::ConstantInt::get(IdT, CaseId), Target(CaseId));
+    }
+    for (auto *Succ : llvm::successors(Next))
+      AddPhiIncoming(Succ, Next);
+    Cfg.getExit()->getTerminator()->replaceSuccessorWith(WhileHeader, Next);
+  }
+
+  auto *EntryCfg = Target(EntryBarrierId);
+  AddPhiIncoming(EntryCfg, &F.getEntryBlock());
+  F.getEntryBlock().getTerminator()->replaceSuccessorWith(WhileHeader, EntryCfg);
+
+  llvm::DeleteDeadBlock(WhileHeader);
+  llvm::removeUnreachableBlocks(F); // the switch's default
+}
+
 // drops all lifetime intrinsics - they are misinforming ASAN otherwise (and are
 // not really fixable at the right scope..)
 void purgeLifetime(SubCFG &Cfg) {
@@ -1569,8 +1664,25 @@ void formSubCfgs(llvm::Function &F, llvm::LoopInfo &LI, llvm::DominatorTree &DT,
 
   IndVar->eraseFromParent();
 
+  const bool DirectBranches = isBarrierGraphReducible(SubCFGs);
+  if (DirectBranches)
+    replaceWhileSwitchWithDirectBranches(F, WhileHeader, SubCFGs, LastBarrierIdStorage);
+  HIPSYCL_DEBUG_INFO << "[SubCFG] " << (DirectBranches ? "Direct branches" : "While/switch")
+                     << " between the subCFGs of " << F.getName() << "\n";
+
   HIPSYCL_DEBUG_EXECUTE_VERBOSE(F.viewCFG();)
   assert(!llvm::verifyFunction(F, &llvm::errs()) && "Function verification failed");
+
+  if (DirectBranches) {
+    // give each loop around barriers a preheader and a single latch that isn't a wi-loop latch
+    DT.recalculate(F);
+    LI.releaseMemory();
+    LI.analyze(DT);
+    llvm::SmallVector<llvm::Loop *, 8> TopLevelLoops{LI.begin(), LI.end()};
+    for (auto *L : TopLevelLoops)
+      llvm::simplifyLoop(L, &DT, &LI, nullptr, nullptr, nullptr, false);
+    return;
+  }
 
   // simplify while loop to get single latch that isn't marked as wi-loop to prevent
   // misunderstandings.
