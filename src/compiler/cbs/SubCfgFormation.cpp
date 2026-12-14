@@ -51,6 +51,7 @@
 #include <iterator>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <set>
 
 #define DEBUG_SUBCFG_FORMATION
@@ -420,6 +421,8 @@ class SubCFG {
   size_t EntryId_;
   llvm::BasicBlock *EntryBarrier_;
   llvm::SmallDenseMap<llvm::BasicBlock *, size_t> ExitIds_;
+  // the exit blocks createExitWithID made, with the id each one stores
+  llvm::SmallDenseMap<llvm::BasicBlock *, size_t> NewExitIds_;
   llvm::AllocaInst *LastBarrierIdStorage_;
   llvm::Value *ContIdx_;
   llvm::BasicBlock *EntryBB_;
@@ -467,8 +470,19 @@ public:
   const BlockVector &getNewBlocks() const noexcept { return NewBlocks_; }
 
   size_t getEntryId() const noexcept { return EntryId_; }
-  const llvm::SmallDenseMap<llvm::BasicBlock *, size_t> &getExitIds() const noexcept {
-    return ExitIds_;
+  const llvm::SmallDenseMap<llvm::BasicBlock *, size_t> &getNewExitIds() const noexcept {
+    return NewExitIds_;
+  }
+  // removeUnreachableBlocks also cuts paths (e.g. after a call to abort()): forget the blocks it
+  // deleted
+  void forgetDeletedBlocks(const llvm::SmallPtrSetImpl<llvm::BasicBlock *> &Live) {
+    llvm::erase_if(NewBlocks_, [&Live](llvm::BasicBlock *BB) { return !Live.contains(BB); });
+    llvm::SmallVector<llvm::BasicBlock *, 4> Deleted;
+    for (auto &[Exit, Id] : NewExitIds_)
+      if (!Live.contains(Exit))
+        Deleted.push_back(Exit);
+    for (auto *Exit : Deleted)
+      NewExitIds_.erase(Exit);
   }
 
   llvm::BasicBlock *getEntry() noexcept { return EntryBB_; }
@@ -531,6 +545,7 @@ SubCFG::createExitWithID(llvm::detail::DenseMapPair<llvm::BasicBlock *, size_t> 
   Builder.CreateBr(TargetBB);
 
   After->getTerminator()->replaceSuccessorWith(BarrierPair.first, Exit);
+  NewExitIds_[Exit] = BarrierPair.second;
   return Exit;
 }
 
@@ -1289,7 +1304,7 @@ bool isBarrierGraphReducible(const std::vector<SubCFG> &SubCFGs) {
   // std::map: ExitBarrierId is DenseMap's empty key
   std::map<size_t, llvm::SmallVector<size_t, 4>> Succs;
   for (auto &Cfg : SubCFGs)
-    for (auto &[Barrier, Id] : Cfg.getExitIds())
+    for (auto &[Exit, Id] : Cfg.getNewExitIds())
       if (!llvm::is_contained(Succs[Cfg.getEntryId()], Id))
         Succs[Cfg.getEntryId()].push_back(Id);
 
@@ -1325,6 +1340,139 @@ bool isBarrierGraphReducible(const std::vector<SubCFG> &SubCFGs) {
   return DFS(EntryBarrierId);
 }
 
+// a single-element alloca for a uniform value crossing barriers, only loaded and stored to
+bool isUniformSlot(const llvm::Value *Ptr) {
+  auto *Slot = llvm::dyn_cast<llvm::AllocaInst>(Ptr);
+  return Slot && !Slot->isArrayAllocation() && Slot->hasMetadata(MDKind::Arrayified) &&
+         llvm::all_of(Slot->users(), [Slot](const llvm::User *U) {
+           auto *SI = llvm::dyn_cast<llvm::StoreInst>(U);
+           return llvm::isa<llvm::LoadInst>(U) || (SI && SI->getValueOperand() != Slot);
+         });
+}
+
+// Evaluates the uniform tail of a subCFG once after its wi-loops, in its successor block Next:
+//  - the uniform branch that chooses between its two next subCFGs replaces the switch on the id;
+//  - the uniform values it stores on every path to a next subCFG (e.g. the loop counter + 1)
+//    are stored again on the edge to it.
+// Otherwise they reach the next subCFG as the values of the last work-item, and SCEV does not see
+// the induction variable of a loop around barriers.
+void evaluateUniformTail(SubCFG &Cfg, llvm::BasicBlock *Next,
+                         const std::map<size_t, llvm::BasicBlock *> &Targets,
+                         const llvm::DominatorTree &DT) {
+  llvm::SmallPtrSet<llvm::BasicBlock *, 16> Blocks{Cfg.getNewBlocks().begin(),
+                                                   Cfg.getNewBlocks().end()};
+  const auto &Exits = Cfg.getNewExitIds();
+  llvm::SmallVector<size_t, 4> Ids;
+  for (auto &[Exit, Id] : Exits)
+    if (!llvm::is_contained(Ids, Id))
+      Ids.push_back(Id);
+  llvm::sort(Ids);
+
+  // the uniform slots the subCFG stores to, each with its store if there is only one
+  llvm::SmallDenseMap<llvm::Value *, llvm::StoreInst *> SlotStore;
+  for (auto *BB : Cfg.getNewBlocks())
+    for (auto &I : *BB)
+      if (auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I);
+          SI && isUniformSlot(SI->getPointerOperand()))
+        if (auto [It, Inserted] = SlotStore.try_emplace(SI->getPointerOperand(), SI); !Inserted)
+          It->second = nullptr;
+
+  // clones the computation of V to the end of Next, or returns nullptr if V is not uniform
+  llvm::DenseMap<llvm::Value *, llvm::Value *> Cache;
+  std::function<llvm::Value *(llvm::Value *)> Clone = [&](llvm::Value *V) -> llvm::Value * {
+    auto *I = llvm::dyn_cast<llvm::Instruction>(V);
+    if (!I)
+      return llvm::isa<llvm::Constant, llvm::Argument>(V) ? V : nullptr;
+    if (auto It = Cache.find(I); It != Cache.end())
+      return It->second;
+    Cache[I] = nullptr; // also stops on cycles
+    // defined before the wi-loops: the same value after them
+    if (!Blocks.contains(I->getParent()))
+      return Cache[I] = DT.dominates(I, Cfg.getEntry()->getTerminator()) ? I : nullptr;
+    if (auto *Phi = llvm::dyn_cast<llvm::PHINode>(I))
+      return Cache[I] =
+                 Phi->getNumIncomingValues() == 1 ? Clone(Phi->getIncomingValue(0)) : nullptr;
+    auto *Load = llvm::dyn_cast<llvm::LoadInst>(I);
+    if (Load ? !Load->isSimple() || !isUniformSlot(Load->getPointerOperand()) ||
+                   SlotStore.count(Load->getPointerOperand())
+             : I->mayReadOrWriteMemory() || !llvm::isSafeToSpeculativelyExecute(I))
+      return nullptr;
+    auto *C = I->clone();
+    for (auto &Op : C->operands()) {
+      auto *OpC = Clone(Op.get());
+      if (!OpC) {
+        C->deleteValue();
+        return nullptr;
+      }
+      Op.set(OpC);
+    }
+    C->setMetadata(llvm::LLVMContext::MD_access_group, nullptr);
+    return Cache[I] = llvm::IRBuilder<>{Next->getTerminator()}.Insert(C, I->getName() + ".uni");
+  };
+
+  // 1) the branch that decides between two next subCFGs: all exits behind each of its sides store
+  //    one id, a different one for each side
+  for (auto *BB : Cfg.getNewBlocks()) {
+    auto *Br = llvm::dyn_cast<llvm::BranchInst>(BB->getTerminator());
+    if (Ids.size() != 2 || !Br || !Br->isConditional())
+      continue;
+    std::optional<size_t> SideId[2];
+    bool Decides = llvm::all_of(Exits, [&](auto &Exit) {
+      for (unsigned S : {0, 1})
+        if (DT.dominates(llvm::BasicBlockEdge{BB, Br->getSuccessor(S)}, Exit.first)) {
+          bool SameId = !SideId[S] || *SideId[S] == Exit.second;
+          SideId[S] = Exit.second;
+          return SameId;
+        }
+      return false;
+    });
+    if (!Decides || !SideId[0] || !SideId[1] || *SideId[0] == *SideId[1])
+      continue;
+    if (auto *Cond = Clone(Br->getCondition())) {
+      auto *Switch = llvm::cast<llvm::SwitchInst>(Next->getTerminator());
+      auto *IdLoad = llvm::cast<llvm::Instruction>(Switch->getCondition());
+      llvm::IRBuilder<>{Switch}.CreateCondBr(Cond, Targets.at(*SideId[0]),
+                                             Targets.at(*SideId[1]));
+      Switch->eraseFromParent();
+      IdLoad->eraseFromParent();
+      HIPSYCL_DEBUG_INFO << "[SubCFG] Uniform exit condition of subCFG " << Cfg.getEntryId()
+                         << " after its wi-loops\n";
+    }
+    break;
+  }
+
+  // 2) the uniform values stored on every path to a next subCFG, again on the edge to it
+  for (auto Id : Ids) {
+    if (Id == ExitBarrierId)
+      continue;
+    llvm::SmallVector<std::pair<llvm::StoreInst *, llvm::Value *>, 4> Stores;
+    for (auto *BB : Cfg.getNewBlocks())
+      for (auto &I : *BB)
+        if (auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I);
+            SI && SlotStore.lookup(SI->getPointerOperand()) == SI &&
+            llvm::all_of(Exits, [&](auto &Exit) {
+              return Exit.second != Id || DT.dominates(BB, Exit.first);
+            }))
+          if (auto *V = Clone(SI->getValueOperand()))
+            Stores.push_back({SI, V});
+    if (Stores.empty())
+      continue;
+    auto *Target = Targets.at(Id);
+    auto *Edge = llvm::BasicBlock::Create(Next->getContext(),
+                                          Next->getName() + ".to." + llvm::Twine{Id},
+                                          Next->getParent(), Target);
+    llvm::IRBuilder<> Builder{Edge};
+    for (auto &[SI, V] : Stores)
+      Builder.CreateAlignedStore(V, SI->getPointerOperand(), SI->getAlign());
+    Builder.CreateBr(Target);
+    Next->getTerminator()->replaceSuccessorWith(Target, Edge);
+    Target->replacePhiUsesWith(Next, Edge);
+    HIPSYCL_DEBUG_INFO << "[SubCFG] " << Stores.size() << " uniform value(s) of subCFG "
+                       << Cfg.getEntryId() << " stored after its wi-loops for barrier " << Id
+                       << "\n";
+  }
+}
+
 // Replaces the while/switch dispatcher by direct branches between the subCFGs, so that a loop
 // around barriers is a natural loop again
 void replaceWhileSwitchWithDirectBranches(llvm::Function &F, llvm::BasicBlock *WhileHeader,
@@ -1332,18 +1480,20 @@ void replaceWhileSwitchWithDirectBranches(llvm::Function &F, llvm::BasicBlock *W
                                           llvm::AllocaInst *LastBarrierIdStorage) {
   auto *Switch = llvm::cast<llvm::SwitchInst>(WhileHeader->getTerminator());
   auto *IdT = llvm::cast<llvm::IntegerType>(LastBarrierIdStorage->getAllocatedType());
-  auto Target = [Switch, IdT](size_t Id) {
-    return Switch->findCaseValue(llvm::ConstantInt::get(IdT, Id))->getCaseSuccessor();
-  };
+  // barrier id -> first block after it (std::map: ExitBarrierId is DenseMap's empty key)
+  std::map<size_t, llvm::BasicBlock *> Targets;
+  for (auto &Case : Switch->cases())
+    Targets[Case.getCaseValue()->getZExtValue()] = Case.getCaseSuccessor();
   // a new predecessor of BB gets the incoming values BB's PHIs have from the while header
   auto AddPhiIncoming = [WhileHeader](llvm::BasicBlock *BB, llvm::BasicBlock *NewPred) {
     for (auto &Phi : BB->phis())
       Phi.addIncoming(Phi.getIncomingValueForBlock(WhileHeader), NewPred);
   };
 
+  llvm::SmallVector<llvm::BasicBlock *, 8> NextBlocks;
   for (auto &Cfg : SubCFGs) {
     llvm::SmallVector<size_t, 4> Ids;
-    for (auto &[Barrier, Id] : Cfg.getExitIds())
+    for (auto &[Exit, Id] : Cfg.getNewExitIds())
       if (!llvm::is_contained(Ids, Id))
         Ids.push_back(Id);
     llvm::sort(Ids); // the default target is the last one: the kernel exit, if possible
@@ -1353,23 +1503,28 @@ void replaceWhileSwitchWithDirectBranches(llvm::Function &F, llvm::BasicBlock *W
                                  Cfg.getExit()->getNextNode());
     llvm::IRBuilder<> Builder{Next};
     if (Ids.size() == 1) {
-      Builder.CreateBr(Target(Ids[0]));
+      Builder.CreateBr(Targets.at(Ids[0]));
     } else {
       auto *Id = Builder.CreateLoad(IdT, LastBarrierIdStorage, "cbs.next.id");
-      auto *NextSwitch = Builder.CreateSwitch(Id, Target(Ids.back()), Ids.size() - 1);
+      auto *NextSwitch = Builder.CreateSwitch(Id, Targets.at(Ids.back()), Ids.size() - 1);
       for (auto CaseId : llvm::drop_end(Ids))
-        NextSwitch->addCase(llvm::ConstantInt::get(IdT, CaseId), Target(CaseId));
+        NextSwitch->addCase(llvm::ConstantInt::get(IdT, CaseId), Targets.at(CaseId));
     }
     for (auto *Succ : llvm::successors(Next))
       AddPhiIncoming(Succ, Next);
     Cfg.getExit()->getTerminator()->replaceSuccessorWith(WhileHeader, Next);
+    NextBlocks.push_back(Next);
   }
 
-  auto *EntryCfg = Target(EntryBarrierId);
+  auto *EntryCfg = Targets.at(EntryBarrierId);
   AddPhiIncoming(EntryCfg, &F.getEntryBlock());
   F.getEntryBlock().getTerminator()->replaceSuccessorWith(WhileHeader, EntryCfg);
 
   llvm::DeleteDeadBlock(WhileHeader);
+
+  llvm::DominatorTree DT{F};
+  for (size_t I = 0; I < SubCFGs.size(); ++I)
+    evaluateUniformTail(SubCFGs[I], NextBlocks[I], Targets, DT);
   llvm::removeUnreachableBlocks(F); // the switch's default
 }
 
@@ -1654,6 +1809,11 @@ void formSubCfgs(llvm::Function &F, llvm::LoopInfo &LI, llvm::DominatorTree &DT,
                                 LastBarrierIdStorage, SubCFGs);
 
   llvm::removeUnreachableBlocks(F);
+  llvm::SmallPtrSet<llvm::BasicBlock *, 32> Live;
+  for (auto &BB : F)
+    Live.insert(&BB);
+  for (auto &Cfg : SubCFGs)
+    Cfg.forgetDeletedBlocks(Live);
 
   DT.recalculate(F);
   arrayifyAllocas(&F.getEntryBlock(), DT, SubCFGs, ReqdArrayElements, VecInfo);
@@ -1664,7 +1824,10 @@ void formSubCfgs(llvm::Function &F, llvm::LoopInfo &LI, llvm::DominatorTree &DT,
 
   IndVar->eraseFromParent();
 
-  const bool DirectBranches = isBarrierGraphReducible(SubCFGs);
+  // a subCFG without exits left (every path ends in e.g. abort()) keeps the dispatcher
+  const bool DirectBranches =
+      llvm::all_of(SubCFGs, [](auto &Cfg) { return !Cfg.getNewExitIds().empty(); }) &&
+      isBarrierGraphReducible(SubCFGs);
   if (DirectBranches)
     replaceWhileSwitchWithDirectBranches(F, WhileHeader, SubCFGs, LastBarrierIdStorage);
   HIPSYCL_DEBUG_INFO << "[SubCFG] " << (DirectBranches ? "Direct branches" : "While/switch")
