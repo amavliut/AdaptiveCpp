@@ -19,6 +19,7 @@
 #include "hipSYCL/compiler/llvm-to-backend/AddressSpaceMap.hpp"
 #include "hipSYCL/compiler/llvm-to-backend/Utils.hpp"
 #include "hipSYCL/compiler/llvm-to-backend/host/HostKernelWrapperPass.hpp"
+#include "hipSYCL/compiler/llvm-to-backend/host/PollyCheck.hpp"
 #include "hipSYCL/compiler/llvm-to-backend/host/StaticLocalMemoryPass.hpp"
 #include "hipSYCL/compiler/utils/LLVMUtils.hpp"
 #include "hipSYCL/glue/llvm-sscp/jit-reflection/queries.hpp"
@@ -255,6 +256,11 @@ bool LLVMToHostTranslator::translateToBackendFormat(llvm::Module &FlavoredModule
     MPM.run(FlavoredModule, MAM);
   });
 
+  // ACPP_S2_POLLY_CHECK=1: report the trip counts of the loops around barriers and whether they
+  // lie in Polly SCoPs, on the module as dumped for "CBS" (before the dump: a reader of the dump
+  // may stop the program once it is complete)
+  if (int Check = getEnvironmentVariableOrDefault<int>("POLLY_CHECK", 0))
+    reportScops(FlavoredModule, Check > 1); // 2: also Polly's remarks on the SCoPs
   enableModuleStateDumping(FlavoredModule, "CBS");
 
   llvm::SmallVector<char> InputFile;
