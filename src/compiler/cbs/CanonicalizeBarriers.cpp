@@ -27,7 +27,10 @@
 #include "hipSYCL/compiler/cbs/PipelineBuilder.hpp"
 #include "hipSYCL/compiler/cbs/SplitterAnnotationAnalysis.hpp"
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 
@@ -97,6 +100,41 @@ bool pruneEmptyRegions(llvm::Function &F, const SplitterAnnotationInfo &SAA) {
   return Changed;
 }
 
+// A loop whose header reaches two different barriers before any other (e.g. barriers in both
+// branches of an if) is entered at two barriers by its cycle of subCFGs: the barrier graph is
+// irreducible and CBS keeps its while/switch dispatcher. A barrier at the header gives the cycle
+// one entry. Valid because a loop around a barrier has uniform control flow.
+bool addLoopHeaderBarriers(llvm::Function &F, SplitterAnnotationInfo &SAA) {
+  llvm::DominatorTree DT{F};
+  llvm::LoopInfo LI{DT};
+  llvm::SmallVector<llvm::BasicBlock *, 4> Headers;
+  for (auto *L : LI.getLoopsInPreorder()) {
+    // the barriers reached first from the header, inside the loop
+    llvm::SmallPtrSet<llvm::Instruction *, 4> First;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 16> Seen;
+    llvm::SmallVector<llvm::BasicBlock *, 8> WL{L->getHeader()};
+    while (!WL.empty()) {
+      auto *BB = WL.pop_back_val();
+      if (!Seen.insert(BB).second)
+        continue;
+      auto Barrier = llvm::find_if(*BB, [&SAA](auto &I) { return utils::isBarrier(&I, SAA); });
+      if (Barrier != BB->end())
+        First.insert(&*Barrier);
+      else
+        for (auto *Succ : llvm::successors(BB))
+          if (L->contains(Succ))
+            WL.push_back(Succ);
+    }
+    if (First.size() > 1)
+      Headers.push_back(L->getHeader());
+  }
+  for (auto *Header : Headers) {
+    HIPSYCL_DEBUG_INFO << "[Canonicalize] Loop header barrier in: " << Header->getName() << "\n";
+    utils::createBarrier(&*Header->getFirstInsertionPt(), SAA);
+  }
+  return !Headers.empty();
+}
+
 bool canonicalizeEntry(llvm::BasicBlock *Entry, SplitterAnnotationInfo &SAA) {
   bool Changed = false;
   if (!utils::hasOnlyBarrier(Entry, SAA)) {
@@ -121,6 +159,7 @@ bool canonicalizeBarriers(llvm::Function &F, SplitterAnnotationInfo &SAA) {
 
   Changed |= canonicalizeEntry(Entry, SAA);
   Changed |= canonicalizeExitBarriers(F, SAA);
+  Changed |= addLoopHeaderBarriers(F, SAA);
 
   llvm::SmallPtrSet<llvm::Instruction *, 8> Barriers;
 
